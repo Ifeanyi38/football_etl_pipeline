@@ -1,0 +1,162 @@
+# EPL 2025/26 season Data Pipeline
+
+An ETL pipeline that pulls Premier League match data from the football-data.org
+API, cleans it with pandas, loads it into PostgreSQL, and runs SQL analytics
+(CTEs, window functions) on top of it.
+
+Built as a data engineering portfolio project — the goal wasn't just "get data
+into a database," it was to actually go through the real process: pull raw
+data, look at what's genuinely there instead of assuming a schema upfront,
+find the real bugs, and fix them.
+
+## What it does
+
+football-data.org API 
+    extract.py (cache raw JSON)
+    transform.py (clean, normalize into 3 tables)
+    load.py (insert into Postgres)
+    analytics.sql (15 CTE/window-function queries)
+    schema.sql(contain the database schema and DDL)
+
+
+One season (2025/26), 380 matches, one Premier League. Not multi-season,
+not multi-competition deliberately scoped down so the project stays
+about proving the ETL/SQL skills, not about handling scale.
+
+## Why the schema looks the way it does
+
+Three tables — `teams`, `referees`, `matches` 
+
+- **`teams`** and **`referees`** are pulled out because their names repeat
+  across many matches (a team plays 38 games, a referee officiates several).
+  Storing that text on every match row would just be repetition for no reason.
+- **Scores stay directly on `matches`**, not their own table — a score is
+  unique to one match, there's nothing to normalize out. Splitting it into
+  a separate table would just mean a mandatory join for basically every
+  query, for zero benefit.
+- IDs (`team_id`, `referee_id`) are the API's own IDs, not invented ones —
+  they're stable across seasons/competitions, so nothing breaks if this
+  ever scales to pull more data later.
+
+## Things that weren't obvious going in
+
+The original plan assumed a flat schema (`league_id` directly on each
+match, flat `home_score`/`away_score` fields). The real API response is
+nested — `competition`, `score.fullTime.home`, `homeTeam.id`, etc. — and
+the free tier folds away deeper fields (lineups, live stats) that aren't
+part of the list endpoint at all. Confirmed this by actually pulling and
+inspecting a real response before writing `schema.sql`, not by guessing
+from documentation.
+
+A few other things that only showed up once real data was in front of me:
+
+- **`nunique()` ignores `None` by default.** Dropping columns where every
+  row has the same value (`competition.*`, `season.*`, `group`, `stage`)
+  meant checking `nunique(dropna=False) == 1` — without `dropna=False`,
+  a column that's `None` on every single row (`season.winner` — leagues
+  don't have a single final match like a cup does) reports `0` unique
+  values, not `1`, and slips past the filter.
+- **At least one fixture keeps its original `matchday` label after being
+  rearranged.** One match tagged `matchday: 31` was actually played after
+  matchday 36/37's real dates. Anything ordering by `matchday` instead of
+  `match_date` (rolling form, streak calculations) gets that one match in
+  the wrong chronological position — fixed by ordering window functions
+  on `match_date` throughout, and reserving `matchday` only for the
+  "table position as of this matchday label" query, where that's actually
+  the right thing to order by.
+- **Timestamps are kept in UTC**, not converted to UK local time. UTC is
+  what the API returns and it's unambiguous; local-time conversion (BST vs
+  GMT depending on the month) is a display decision, not something worth
+  baking into stored data.
+
+## Setup
+
+```bash
+python -m venv venv
+venv\Scripts\Activate.ps1          # Windows
+pip install -r requirements.txt
+```
+
+Create a `.env` file (not committed):
+
+FOOTBALL_API_KEY=your_key_here
+DB_USER=postgres
+DB_PASSWORD=your_password
+DB_HOST=localhost
+DB_PORT=5432
+DB_NAME=epl_25_26
+
+
+Create the database and schema:
+```bash
+createdb -U postgres epl_25_26
+psql -U postgres -d epl_25_26 -f db/schema.sql
+```
+
+Run the pipeline:
+```bash
+python src/extract.py     # pulls and caches the season's matches
+python src/load.py        # transforms and loads into Postgres
+```
+
+Run the analytics:
+```bash
+psql -U postgres -d epl_25_26 -f db/analytics.sql
+```
+
+## The analytics
+
+15 queries in `db/analytics.sql`, roughly in order of build complexity:
+
+1. **League table** — points, W/D/L, goal difference. Built by reshaping
+   each match into a home-team row and an away-team row (`UNION ALL`),
+   since a team's result is split across different columns depending on
+   which side they played.
+2. **Match outcome distribution** — home win / draw / away win % across
+   the season.
+3. **Home vs away split** — same reshaping idea as #1, with a `venue`
+   label added so home and away form can be compared per team instead
+   of combined into one total.
+4. **Attack & defence rankings** — goals for/against, ranked separately.
+5. **Rolling 5-match form** — points earned over each team's last 5
+   games, using `SUM() OVER (PARTITION BY team_id ORDER BY match_date
+   ROWS BETWEEN 4 PRECEDING AND CURRENT ROW)`.
+6. **League position by matchday** — running total of points per matchday,
+   ranked within each matchday, so table position over time can be
+   tracked rather than just the final standings.
+7. **Half-time → full-time relationship** — how often the half-time
+   leader actually goes on to win.
+8. **Comeback analysis** — losing at half-time, winning at full-time.
+9. **Lead-protection analysis** — leading at half-time, holding on.
+10. **Most common scorelines**.
+11. **Matchday trends** — goals and result splits by matchday.
+12. **Kickoff-time analysis** — results grouped by time of day.
+13. **Referee outcome analysis** — matches officiated, result splits per
+    referee. Framed as pattern/association, not causation — referees
+    aren't randomly assigned to matches, so this isn't evidence that a
+    referee affects outcomes.
+14. **Team consistency** — win rate per team.
+15. **Longest unbeaten/winning streak per team** — a "gaps and islands"
+    pattern: a running count that only increments on a result that
+    breaks the streak, so it stays constant during a run and jumps once
+    the streak ends. Grouping by that running count gives the length of
+    each individual streak; `MAX()` finds the longest. Unbeaten and
+    winning streaks are calculated in separate CTEs rather than one
+    combined group — a draw ends a winning streak but not an unbeaten
+    one, and grouping them together was an actual bug caught during
+    testing (it silently split real unbeaten runs that included a draw).
+
+## What's not in this dataset
+
+No player-level stats, no goal scorers or minute-by-minute timing, no
+shots/possession data. The competition-wide matches endpoint used here
+only returns final and half-time scores — that level of detail exists on
+the API, but only via the single-match detail endpoint, which would mean
+380 separate calls instead of one bulk pull for the season. Left out
+deliberately, not missed.
+
+## Not yet built
+
+- Airflow orchestration for daily/scheduled pulls (planned once further
+  along in learning it — currently a manual, one-time historical pull)
+- Season-over-season visualization
